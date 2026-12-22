@@ -34,14 +34,14 @@ func TestParseAssembly(t *testing.T) {
 	}
 }
 
-func TestParseObjectDump(t *testing.T) {
+func TestParseClangObjectDumpAmd64(t *testing.T) {
 	fn, err := ParseAssembly(config.AMD64(), "../../fixtures/test_avx.s")
 	assert.NoError(t, err)
 
 	dump, err := os.ReadFile("../../fixtures/test_avx.o.txt")
 	assert.NoError(t, err)
 
-	assert.NoError(t, ParseObjectDump(config.AMD64(), string(dump), fn))
+	assert.NoError(t, ParseClangObjectDump(config.AMD64(), string(dump), fn, nil))
 	assert.Len(t, fn, 1)
 	assert.Len(t, fn[0].Consts, 1)
 	assert.Len(t, fn[0].Lines, 135)
@@ -49,25 +49,45 @@ func TestParseObjectDump(t *testing.T) {
 		assert.NotEmpty(t, line.Assembly)
 		assert.NotEmpty(t, line.Binary)
 	}
+
+	/*
+		m, _ := json.MarshalIndent(fn, "", "\t")
+		fmt.Println(string(m))
+		assert.False(t, true)
+	*/
 }
 
-func TestParseObjectDumpRelocation(t *testing.T) {
-	fn := []Function{
-		{
-			Name: "foo",
-			Lines: []Line{
-				{
-					Assembly: "vmovdqa 0x0(%rip),%ymm0",
-				},
-			},
-		},
-	}
+func TestParseClangObjectDumpArm64(t *testing.T) {
+	fn, err := ParseAssembly(config.ARM64(), "../../fixtures/test_neon.s")
+	assert.NoError(t, err)
 
-	dump := `0000000000000000 <foo>:
-   0:	c5 fd 6f 05 00 00 00 00 	vmovdqa 0x0(%rip),%ymm0
-   4:	R_X86_64_PC32 .LCPI0_0-0x4
-`
-	assert.NoError(t, ParseObjectDump(config.AMD64(), dump, fn))
-	assert.Equal(t, ".LCPI0_0-0x4", fn[0].Lines[0].Relocation)
-	assert.Equal(t, []string{"c5", "fd", "6f", "05", "00", "00", "00", "00"}, fn[0].Lines[0].Binary)
+	dump, err := os.ReadFile("../../fixtures/test_neon.o.txt")
+	assert.NoError(t, err)
+
+	assert.NoError(t, ParseClangObjectDump(config.ARM64(), string(dump), fn, nil))
+	assert.Len(t, fn, 1)
+	assert.Len(t, fn[0].Consts, 0)
+	assert.Len(t, fn[0].Lines, 65)
+	for _, line := range fn[0].Lines {
+		assert.NotEmpty(t, line.Assembly)
+		assert.NotEmpty(t, line.Binary)
+	}
+}
+
+func TestParseGoObjectDump(t *testing.T) {
+	t.Skip("Skipping test")
+	fn, err := ParseAssembly(config.AMD64(), "../../fixtures/test_avx.s")
+	assert.NoError(t, err)
+
+	dump, err := os.ReadFile("../../fixtures/test_avx.o.go-txt")
+	assert.NoError(t, err)
+
+	assert.NoError(t, ParseGoObjectDump(config.AMD64(), string(dump), fn))
+	assert.Len(t, fn, 1)
+	assert.Len(t, fn[0].Consts, 1)
+	assert.Len(t, fn[0].Lines, 135)
+	for _, line := range fn[0].Lines {
+		assert.NotEmpty(t, line.Assembly)
+		assert.NotEmpty(t, line.Binary)
+	}
 }

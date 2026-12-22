@@ -4,17 +4,15 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"runtime"
 	"unsafe"
 
-	"github.com/klauspost/cpuid/v2"
+	"golang.org/x/sys/cpu"
 )
 
 var (
-	avx2     = cpuid.CPU.Supports(cpuid.AVX2) && cpuid.CPU.Supports(cpuid.FMA3)
-	apple    = runtime.GOARCH == "arm64" && runtime.GOOS == "darwin"
-	neon     = runtime.GOARCH == "arm64" && cpuid.CPU.Supports(cpuid.SVE)
-	hardware = avx2 || apple || neon
+	avx2           = cpu.X86.HasAVX2 && cpu.X86.HasFMA
+	neon           = cpu.ARM64.HasASIMD
+	useAccelerated = avx2 || neon
 )
 
 var (
@@ -26,8 +24,8 @@ var (
 // Matmul multiplies matrix M by N and writes the result into dst
 func Matmul(dst, m, n *Matrix) {
 	switch {
-	case hardware:
-		f32_matmul(unsafe.Pointer(&dst.Data[0]), unsafe.Pointer(&m.Data[0]), unsafe.Pointer(&n.Data[0]),
+	case useAccelerated:
+		f32_matmul(unsafe.SliceData(dst.Data), unsafe.SliceData(m.Data), unsafe.SliceData(n.Data),
 			dimensionsOf(m.Rows, m.Cols, n.Rows, n.Cols),
 		)
 	default:

@@ -17,6 +17,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"runtime"
 
 	"github.com/kelindar/gocc"
 	"github.com/kelindar/gocc/internal/config"
@@ -26,10 +27,16 @@ import (
 func init() {
 	command.PersistentFlags().StringP("output", "o", "", "output directory of generated files")
 	command.PersistentFlags().StringSliceP("machine-option", "m", nil, "machine option for clang")
+	command.PersistentFlags().StringSlice("compiler-option", nil, "raw compiler option for clang")
 	command.PersistentFlags().IntP("optimize-level", "O", 0, "optimization level for clang")
 	command.PersistentFlags().StringP("arch", "a", "amd64", "target architecture to use")
 	command.PersistentFlags().StringP("package", "p", "", "go package name to use for the stubs")
-	command.PersistentFlags().BoolP("local", "l", false, "use local machine for compilation")
+	command.PersistentFlags().StringP("suffix", "s", "", "suffix to add to the generated files")
+	command.PersistentFlags().String("function-suffix", "", "suffix to add to the generated functions")
+	command.PersistentFlags().String("server", "", "address of a gocc webserver to compile on, instead of this machine (default: $GOCC_SERVER)")
+	command.PersistentFlags().BoolP("local", "l", false, "compile on this machine even when a server is given")
+	command.PersistentFlags().Bool("with-os-tag", false, "generate OS-specific build tags")
+	command.PersistentFlags().Bool("with-internal-functions", false, "enable compiler-emitted internal helper functions (experimental)")
 }
 
 func main() {
@@ -56,47 +63,68 @@ var command = &cobra.Command{
 		for _, m := range machineOptions {
 			options = append(options, "-m"+m)
 		}
+		compilerOptions, _ := cmd.PersistentFlags().GetStringSlice("compiler-option")
+		options = append(options, compilerOptions...)
 
 		// Load the architecture
 		target, _ := cmd.PersistentFlags().GetString("arch")
 		optimizeLevel, _ := cmd.PersistentFlags().GetInt("optimize-level")
-		packageName, _ := cmd.PersistentFlags().GetString("package")
 		options = append(options, fmt.Sprintf("-O%d", optimizeLevel))
+		packageName, _ := cmd.PersistentFlags().GetString("package")
+		suffix, _ := cmd.PersistentFlags().GetString("suffix")
+		functionSuffix, _ := cmd.PersistentFlags().GetString("function-suffix")
+		withOsTag, _ := cmd.PersistentFlags().GetBool("with-os-tag")
+		withInternalFunctions, _ := cmd.PersistentFlags().GetBool("with-internal-functions")
 
-		// Compile locally or remotely
-		local, _ := cmd.PersistentFlags().GetBool("local")
-		switch local {
-		case true:
-			if err := compileLocally(target, args[0], output, packageName, options...); err != nil {
+		// Compile on this machine unless a server is given.
+		server, _ := cmd.PersistentFlags().GetString("server")
+		if server == "" {
+			server = os.Getenv("GOCC_SERVER")
+		}
+		if local, _ := cmd.PersistentFlags().GetBool("local"); local || server == "" {
+			if err := compileLocally(target, args[0], output, suffix, functionSuffix, packageName, withOsTag, withInternalFunctions, options...); err != nil {
 				exit(err)
 			}
-		default:
-			if err := compileRemotely(target, args[0], output, packageName, options...); err != nil {
-				exit(err)
-			}
+			return
+		}
+
+		remote := gocc.Remote{
+			Server:                server,
+			Token:                 os.Getenv("GOCC_TOKEN"),
+			Arch:                  target,
+			Source:                args[0],
+			Output:                output,
+			Package:               packageName,
+			Suffix:                suffix,
+			FuncSuffix:            functionSuffix,
+			Options:               options,
+			WithInternalFunctions: withInternalFunctions,
+		}
+		if withOsTag {
+			// the tag of this machine, not of the one compiling
+			remote.OS = runtime.GOOS
+		}
+		if err := remote.Translate(); err != nil {
+			exit(err)
 		}
 	},
 }
 
-func compileRemotely(target, source, outputDir, packageName string, options ...string) error {
-	remote, err := gocc.NewRemote(target, source, outputDir, packageName, options...)
-	if err != nil {
-		return err
-	}
-
-	return remote.Translate()
-}
-
-func compileLocally(target, source, outputDir, packageName string, options ...string) error {
+func compileLocally(target, source, outputDir, suffix, functionSuffix, packageName string, withOsTag, withInternalFunctions bool, options ...string) error {
 	arch, err := config.For(target)
 	if err != nil {
 		exit(err)
 	}
 
-	local, err := gocc.NewLocal(arch, source, outputDir, packageName, options...)
+	if withOsTag {
+		arch.BuildTags += fmt.Sprintf(" && %s", runtime.GOOS)
+	}
+
+	local, err := gocc.NewLocalWithSuffix(arch, source, outputDir, suffix, functionSuffix, packageName, options...)
 	if err != nil {
 		return err
 	}
+	local.WithInternalFunctions = withInternalFunctions
 
 	return local.Translate()
 }

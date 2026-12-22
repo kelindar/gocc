@@ -22,24 +22,29 @@ import (
 
 // Arch represents a context for a specific architecture
 type Arch struct {
-	Name         string         // Architecture name
-	Attribute    *regexp.Regexp // Parses assembly attributes
-	Function     *regexp.Regexp // Parses assembly function names
-	Label        *regexp.Regexp // Parses assembly labels
-	Code         *regexp.Regexp // Parses assembly code
-	Symbol       *regexp.Regexp // Parses assembly symbols
-	Data         *regexp.Regexp // Parses assembly data
-	Comment      *regexp.Regexp // Parses assembly comments
-	Const        *regexp.Regexp // Parses assembly constants
-	Registers    []string       // Registers to use
-	FloatRegs    []string       // Floating-point registers to use
-	Float32Op    string         // Float32 move instruction from FP stack slot to FP register
-	Float64Op    string         // Float64 move instruction from FP stack slot to FP register
-	BuildTags    string         // Golang build tags
-	CommentCh    string         // Assembly comment character
-	CallOp       string         // Call instruction to use to move the params onto the stack
-	Disassembler []string       // Disassembler to use and flags
-	ClangFlags   []string       // Flags for clang
+	Name           string          // Architecture name
+	Attribute      *regexp.Regexp  // Parses assembly attributes (must capture the attribute name)
+	Function       *regexp.Regexp  // Parses assembly function names
+	FunctionEnd    *regexp.Regexp  // Matches assembly function end marker
+	SourceLabel    *regexp.Regexp  // Parses assembly labels
+	Code           *regexp.Regexp  // Parses assembly code
+	Symbol         *regexp.Regexp  // Parses assembly symbols
+	Data           *regexp.Regexp  // Parses assembly data
+	Comment        *regexp.Regexp  // Parses assembly comments
+	Label          *regexp.Regexp  // Finds label inside an instruction
+	DataLoad       *regexp.Regexp  // Finds instructions with data loads
+	JumpInstr      *regexp.Regexp  // Parses assembly jump instructions
+	ConstAttrs     []string        // Data attributes
+	Registers      []string        // Registers to use
+	FloatRegisters []string        // Floating point registers
+	RetRegister    string          // Register for return values
+	BuildTags      string          // Golang build tags
+	CommentCh      string          // Assembly comment character
+	MovInstr       map[int8]string // Instruction to use to load/store for various sizes
+	MovFPInstr     map[int8]string // Instruction to use to load/store floating point values
+	LoadInstr      map[int8]string // Instruction for loading registers (optional)
+	Disassembler   []string        // Disassembler to use and flags
+	ClangFlags     []string        // Flags for clang
 }
 
 // For returns a configuration for a given architecture
@@ -53,6 +58,10 @@ func For(arch string) (*Arch, error) {
 		return Apple(), nil
 	case "neon":
 		return Neon(), nil
+	case "sve":
+		return SVE(), nil
+	case "sve2":
+		return SVE2(), nil
 	case "avx2":
 		return Avx2(), nil
 	case "avx512":
@@ -66,39 +75,52 @@ func For(arch string) (*Arch, error) {
 
 // AMD64 returns a configuration for AMD64 architecture
 func AMD64() *Arch {
-	return &Arch{
-		Name:         "amd64",
-		Attribute:    regexp.MustCompile(`^\s+\..+$`),
-		Function:     regexp.MustCompile(`^\w+:.*$`),
-		Label:        regexp.MustCompile(`^\.[A-Z0-9]+_\d+:.*$`),
-		Code:         regexp.MustCompile(`^\s+\w+.+$`),
-		Symbol:       regexp.MustCompile(`^\w+\s+<\w+>:$`),
-		Data:         regexp.MustCompile(`^\w+:\s+\w+\s+.+$`),
-		Comment:      regexp.MustCompile(`^\s*#.*$`),
-		Const:        regexp.MustCompile(`^\s+\.(byte|short|long|int|quad|zero|fill)\s+.+$`),
-		Registers:    []string{"DI", "SI", "DX", "CX"},
-		FloatRegs:    []string{"X0", "X1", "X2", "X3", "X4", "X5", "X6", "X7"},
-		Float32Op:    "MOVSS",
-		Float64Op:    "MOVSD",
-		BuildTags:    "//go:build !noasm && amd64\n",
-		CommentCh:    "#",
-		CallOp:       "MOVQ",
-		ClangFlags:   []string{"--target=x86_64-linux-gnu", "-mno-red-zone", "-mstackrealign"},
-		Disassembler: []string{"objdump", "--insn-width", "16"},
+	arch := &Arch{
+		Name:           "amd64",
+		Attribute:      regexp.MustCompile(`^\s+\.(\w+).+$`),
+		Function:       regexp.MustCompile(`^\w+:.*$`),
+		FunctionEnd:    regexp.MustCompile(`^\.Lfunc_end\d+:$`),
+		SourceLabel:    regexp.MustCompile(`^\.[A-Z0-9]+_\d+:.*$`),
+		Code:           regexp.MustCompile(`^\s+\w+.+$`),
+		Symbol:         regexp.MustCompile(`^\w+\s+<\w+>:$`),
+		Data:           regexp.MustCompile(`^\w+:\s+\w+\s+.+$`),
+		Comment:        regexp.MustCompile(`^\s*#.*$`),
+		Label:          regexp.MustCompile(`[A-Z0-9]+_\d+`),
+		DataLoad:       regexp.MustCompile(`\[\s*[re]ip\s*[+-]\s*[.]?(?P<var>[A-Za-z_]\w*(?:[.]\w+)*)\s*(?P<offset>[+-]\s*\d+)?\s*\]`),
+		JumpInstr:      regexp.MustCompile(`^(?P<instr>J\w+)[^;]+;.*?[.](?P<label>\w+)$`),
+		ConstAttrs:     []string{"ascii", "asciz", "byte", "double", "float", "hword", "int", "long", "octa", "quad", "short", "single", "skip", "space", "string", "word", "xword", "zero"},
+		Registers:      []string{"DI", "SI", "DX", "CX", "R8", "R9"},
+		FloatRegisters: []string{"X0", "X1", "X2", "X3", "X4", "X5", "X6", "X7"},
+		RetRegister:    "AX",
+		BuildTags:      "//go:build !noasm && amd64",
+		CommentCh:      "#",
+		MovInstr:       map[int8]string{1: "MOVB", 2: "MOVW", 4: "MOVL", 8: "MOVQ"},
+		MovFPInstr:     map[int8]string{4: "MOVSS", 8: "MOVSD"},
+		LoadInstr:      map[int8]string{1: "MOVBQZX", 2: "MOVWQZX", 4: "MOVLQZX", 8: "MOVQ"},
+		ClangFlags:     []string{"--target=x86_64-linux-gnu", "-masm=intel"},
+		//Disassembler: []string{"--insn-width", "16"},
 	}
+
+	if runtime.GOOS == "darwin" {
+		arch.ClangFlags = append(arch.ClangFlags, "-arch", "x86_64", "--sysroot=/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/")
+		arch.Disassembler = []string{}
+		return arch
+	}
+
+	return arch
 }
 
 // Avx2 returns a configuration for AMD64 architecture with AVX2 support
 func Avx2() *Arch {
 	arch := AMD64()
-	arch.ClangFlags = append(arch.ClangFlags, "-masm=intel", "-mavx2", "-mfma")
+	arch.ClangFlags = append(arch.ClangFlags, "-mavx2", "-mfma")
 	return arch
 }
 
 // Avx512 returns a configuration for AMD64 architecture with AVX512 support
 func Avx512() *Arch {
 	arch := AMD64()
-	arch.ClangFlags = append(arch.ClangFlags, "-masm=intel", "-mavx", "-mfma", "-mavx512f", "-mavx512dq")
+	arch.ClangFlags = append(arch.ClangFlags, "-mavx", "-mfma", "-mavx512f", "-mavx512dq")
 	return arch
 }
 
@@ -106,74 +128,60 @@ func Avx512() *Arch {
 
 // ARM64 returns a configuration for ARM64 architecture
 func ARM64() *Arch {
-	return &Arch{
-		Name:       "arm64",
-		Attribute:  regexp.MustCompile(`^\s+\..+$`),
-		Function:   regexp.MustCompile(`^\w+:.*$`),
-		Label:      regexp.MustCompile(`^.[A-Z0-9]+_\d+:.*$`),
-		Code:       regexp.MustCompile(`^\s+\w+.+$`),
-		Symbol:     regexp.MustCompile(`^\w+\s+<\w+>:$`),
-		Data:       regexp.MustCompile(`^\w+:\s+\w+\s+.+$`),
-		Comment:    regexp.MustCompile(`^\s*//.*$`),
-		Const:      regexp.MustCompile(`^not_implemented$`),
-		Registers:  []string{"R0", "R1", "R2", "R3"},
-		FloatRegs:  []string{"F0", "F1", "F2", "F3", "F4", "F5", "F6", "F7"},
-		Float32Op:  "FMOVS",
-		Float64Op:  "FMOVD",
-		BuildTags:  "//go:build !noasm && !darwin && arm64\n",
-		CommentCh:  "//",
-		CallOp:     "MOVD",
-		ClangFlags: []string{"--target=aarch64-linux-gnu", "-fomit-frame-pointer"},
+	arch := &Arch{
+		Name:           "arm64",
+		Attribute:      regexp.MustCompile(`^\s+\.(\w+).+$`),
+		Function:       regexp.MustCompile(`^\w+:.*$`),
+		FunctionEnd:    regexp.MustCompile(`^\.Lfunc_end\d+:$`),
+		SourceLabel:    regexp.MustCompile(`^\.[A-Z0-9]+_\d+:.*$`),
+		Code:           regexp.MustCompile(`^\s+\w+.+$`),
+		Symbol:         regexp.MustCompile(`^\w+\s+<\w+>:$`),
+		Data:           regexp.MustCompile(`^\w+:\s+\w+\s+.+$`),
+		Comment:        regexp.MustCompile(`^\s*//.*$`),
+		ConstAttrs:     []string{"ascii", "asciz", "byte", "double", "float", "hword", "int", "long", "octa", "quad", "short", "single", "skip", "space", "string", "word", "xword", "zero"},
+		Label:          regexp.MustCompile(`[A-Z0-9]+_\d+`),
+		DataLoad:       regexp.MustCompile(`^ADRP\s+[^;]+?(?P<register>\bR\d+);.*?[.]?\b(?P<var>[A-Za-z_][A-Za-z0-9_]*(?:[.][A-Za-z0-9_]+)*)$`),
+		JumpInstr:      regexp.MustCompile(`^(?P<instr>(?:JMP|B[.]?(?:AL|NE|EQ|C[CS]|L[TESO]|G[TE]|PL|H[IS]|MI|V[CS])|CB[N]?Z[W]?\s+\S+|TB[N]?Z[W]?\s+\S+\s+\S+))\s+((?:[-]?\d*[(]PC[)])|(?:\w+[(]SB[)]));.*?(?P<label>[Ll_][a-zA-Z0-9_]+)$`),
+		Registers:      []string{"R0", "R1", "R2", "R3", "R4", "R5", "R6", "R7"},
+		FloatRegisters: []string{"F0", "F1", "F2", "F3", "F4", "F5", "F6", "F7"},
+		RetRegister:    "R0",
+		BuildTags:      "//go:build !noasm && arm64",
+		CommentCh:      "//",
+		MovInstr:       map[int8]string{1: "MOVB", 2: "MOVH", 4: "MOVW", 8: "MOVD"},
+		MovFPInstr:     map[int8]string{4: "FMOVS", 8: "FMOVD"},
+		ClangFlags:     []string{"--target=aarch64-linux-gnu", "-ffixed-x18", "-ffixed-x27", "-ffixed-x28"},
 	}
+
+	return arch
 }
 
 // Neon returns a configuration for ARM64 architecture with NEON support
 func Neon() *Arch {
 	arch := ARM64()
-	arch.ClangFlags = append(arch.ClangFlags, "-mfpu=neon", "-mfloat-abi=hard")
+	arch.BuildTags += " && !darwin"
 	return arch
 }
 
 func SVE() *Arch {
 	arch := ARM64()
-	arch.ClangFlags = append(arch.ClangFlags, "-mfpu=sve", "-mfloat-abi=hard")
+	arch.ClangFlags = append(arch.ClangFlags, "-march=armv8.2-a+sve")
+	return arch
+}
+
+func SVE2() *Arch {
+	arch := ARM64()
+	arch.ClangFlags = append(arch.ClangFlags, "-march=armv8.5-a+sve2")
 	return arch
 }
 
 // ------------------------------------- Apple ARM64 -------------------------------------
 
-// Apple returns a configuration for ARM64 architecture. On my M1 mac, supported features are:
-// AESARM, ASIMD, ASIMDDP, ASIMDHP, ASIMDRDM, ATOMICS, CRC32, DCPOP, FCMA, FP, FPHP, GPA, JSCVT, LRCPC, PMULL, SHA1, SHA2, SHA3, SHA512
+// Apple uses the same ELF input as ARM64 for the instruction decoder.
+// Only the generated Go files are specific to Darwin.
 func Apple() *Arch {
-	if runtime.GOOS != "darwin" {
-		arch := ARM64()
-		arch.BuildTags = "//go:build !noasm && darwin && arm64\n"
-		arch.ClangFlags = []string{"--target=aarch64-apple-darwin", "--sysroot=/usr/osxcross/SDK/MacOSX11.3.sdk/", "-fomit-frame-pointer"}
-		return arch
-	}
-
-	return &Arch{
-		Name:      "arm64",
-		Attribute: regexp.MustCompile(`^\s+\..+$`),
-		Function:  regexp.MustCompile(`^\w+:.*$`),
-		Label:     regexp.MustCompile(`^[A-Z0-9]+_\d+:.*$`),
-		Code:      regexp.MustCompile(`^\s+\w+.+$`),
-		Symbol:    regexp.MustCompile(`^\w+\s+<\w+>:$`),
-		Data:      regexp.MustCompile(`^\w+:\s+\w+\s+.+$`),
-		Comment:   regexp.MustCompile(`^\s*;.*$`),
-		Const:     regexp.MustCompile(`^not_implemented$`),
-		Registers: []string{"R0", "R1", "R2", "R3"},
-		FloatRegs: []string{"F0", "F1", "F2", "F3", "F4", "F5", "F6", "F7"},
-		Float32Op: "FMOVS",
-		Float64Op: "FMOVD",
-		BuildTags: "//go:build !noasm && darwin && arm64\n",
-		CommentCh: ";",
-		CallOp:    "MOVD",
-		ClangFlags: []string{
-			"--target=aarch64-apple-darwin",
-			"-fomit-frame-pointer",
-		},
-	}
+	arch := ARM64()
+	arch.BuildTags += " && darwin"
+	return arch
 }
 
 // ------------------------------------- Toolchain -------------------------------------
@@ -181,17 +189,26 @@ func Apple() *Arch {
 // FindClang resolves clang compiler to use.
 func FindClang() (string, error) {
 	return find([]string{
-		"clang-17", "clang-16", "clang-15", "clang-14",
-		"clang-13", "clang-12", "clang-11", "clang-10",
+		"clang-19", "clang-18",
+		"clang-17", "clang-16",
+		"clang-15", "clang-14",
 		"clang",
 	})
 }
 
-// FindObjdump resolves clang disassembler to use.
-func FindObjdump() (string, error) {
+// FindClangObjdump resolves clang disassembler to use.
+func FindClangObjdump() (string, error) {
 	return find([]string{
-		"llvm-objdump-17", "llvm-objdump-16", "llvm-objdump-15", "llvm-objdump-14",
-		"llvm-objdump-13", "llvm-objdump-12", "llvm-objdump-11", "llvm-objdump-10",
+		"llvm-objdump-19", "llvm-objdump-18",
+		"llvm-objdump-17", "llvm-objdump-16",
+		"llvm-objdump-15", "llvm-objdump-14",
 		"llvm-objdump", "objdump",
+	})
+}
+
+// FindGoObjdump resolves go toolchain to use.
+func FindGoObjdump() (string, error) {
+	return find([]string{
+		"golang", "go",
 	})
 }
