@@ -5,204 +5,197 @@
 <a href="https://opensource.org/license/apache-2-0/"><img src="https://img.shields.io/badge/License-Apache-blue.svg" alt="License"></a>
 </p>
 
-## GOCC: Compile C to Go Assembly
+# Compile C to Go assembly
 
-This utility transpiles C code to Go assembly. It uses the LLVM toolchain to compile C code to assembly and machine code and generates Go assembly from it, as well as the corresponding Go stubs. This is useful for certain features such as using intrinsics, which are not supported by the Go ecosystem.
-Generated Go assembly uses Plan 9 mnemonics wherever `cmd/asm` reassembles them to the same machine
-code, making the output more suitable for tuning or as a starting point. Instructions `cmd/asm` cannot
-express (x87, `SETcc`/`CMOVcc`, `MOVZX`/`MOVSX`, some legacy SSE names, ...) are emitted as raw bytes
-with the decoded instruction in a comment; the list is verified against the real assembler by
-`TestAmd64DenylistRoundTrips`.
+gocc turns a C function into Go assembly and a matching Go declaration.
+For a tight loop, you can let Clang vectorize ordinary C or write the loop
+with SIMD intrinsics.
 
-## Features
+Check the generated `.go` and `.s` files into your package. Anyone building
+it can use the Go toolchain alone, without Clang or cgo.
 
-- Only requires `clang` and `objdump` to be installed in order to compile.
-- Auto-detects the appropriate version of `clang` and `objdump` to use.
-- Supports cross-compilation.
-- Annotated C functions will have their Go stubs auto-generated.
-- Compiler-emitted helper functions are supported with `--with-internal-functions`
-  (experimental).
-- Automatically formats go assembly using `asmfmt`.
+## Getting started
 
-## Annotating C functions
+You'll need Go 1.27 or later, Clang and `llvm-objdump` or `objdump`.
+On Ubuntu, run `sudo apt install build-essential clang llvm`. On macOS,
+install the Xcode command line tools with `xcode-select --install`.
 
-Only functions with gocc annotation will be compiled into Go functions, note that there's some limitations
-for parameters - for example when using Go slices, 3 parameters in C have to be used (base pointer, length
-and capacity). The tool will check whether the C signature is compatible with the go signature.
+```sh
+go install github.com/kelindar/gocc/cmd/gocc@latest
+```
 
-An example annotation:
+Suppose you want to sum the bytes in a Go slice. Save this as
+`csrc/sum.c` under your Go package directory. Go ignores the C file there.
 
 ```c
-// gocc: simd_fn(input string) int64
-int64_t simd_fn(char *input1, uint64_t input1_len) {
-  ...
+#include <stdint.h>
+
+// gocc: Sum(data []byte) uint64
+// gocc-omit-cap: data
+uint64_t sum(const uint8_t *data, uint64_t len) {
+    uint64_t total = 0;
+    for (uint64_t i = 0; i < len; i++) {
+        total += data[i];
+    }
+    return total;
 }
 ```
 
-### Slices without their capacity
+Run gocc from the package directory, replacing `stats` with your package name.
 
-A slice is three parameters in C. A function that has no use for the capacity can leave it out
-for the slices it lists in a `gocc-omit-cap` directive:
-
-```c
-// gocc: Dot(a []float32, b []float32) float32
-// gocc-omit-cap: a, b
-float dot(const float *a, uint64_t a_len, const float *b, uint64_t b_len) {
-  ...
-}
+```sh
+gocc csrc/sum.c -p stats -a amd64 -O3
 ```
 
-The listed slices are a pointer and a length in C; the others keep their capacity. Nothing
-changes for the Go caller: the capacity still has its word in the arguments, the generated
-code does not load it. This matters where argument registers are short. amd64 has six for
-integers and pointers, which three slices fill without their capacities and two fill with them.
-
-### String and `[]byte` variants of a function
-
-Go code often needs the same routine for strings and for byte slices. A `gocc-variant` directive
-adds a second Go signature to a function, without compiling the C code twice:
-
-```c
-// gocc: ValidString(data string) bool
-// gocc-variant: Valid(data []byte) bool
-bool ascii_valid(const unsigned char *data, uint64_t len) {
-  ...
-}
-```
-
-The signatures of a function may differ only in taking a parameter as a `string` or as a `[]byte`.
-Either form can be on the `gocc:` line, a function can have several variants, and they may mix the
-two, as in `IndexString(haystack string, needle []byte)`. One of the signatures has to take
-`[]byte` for every parameter that any of them takes as `[]byte`.
-
-The C function takes a pointer and a length for each string and each slice: a function with
-variants has no capacity parameters, for any of its slices. For the example above gocc generates
-(comments omitted):
+This writes `sum.go` and `sum.s` in the current directory. You can now call
+`Sum` from Go.
 
 ```go
-//go:noescape
-func Valid(data []byte) bool
-
-func ValidString(data string) bool {
-	return validStringInternal(data, 0)
-}
-
-//go:noescape
-func validStringInternal(data string, _ int) bool
+total := Sum([]byte{10, 20, 30}) // 60
 ```
 
-```
-TEXT ·Valid(SB), NOSPLIT, $0-25
-	MOVD data_base+0(FP), R0
-	MOVD data_len+8(FP), R1
-	...
+The `gocc:` comment gives the function its Go name and signature.
+The second comment tells gocc to pass only the slice pointer and length.
+The loop never needs the capacity.
 
-TEXT ·validStringInternal(SB), NOSPLIT|NOFRAME, $0-25
-	JMP ·Valid(SB)
-```
+## Function signatures
 
-The assembly is declared with the `[]byte` form and loads the pointer and the length; the
-capacity word of the frame is skipped. The blank `int` gives a string the size of a slice, so
-both entry points have the same frame and the string one is a single jump. Calling through it
-costs one more stored word per string and that jump.
+gocc checks each Go signature against the C function below it.
+If a file contains any `gocc:` annotations, gocc generates Go declarations
+only for those functions. If you leave them out entirely, gocc infers
+declarations for non-static C functions that return `void`.
 
-## Setting up locally
+| Go parameter | What the C function takes |
+| --- | --- |
+| `string` | Pointer and length |
+| `[]T` | Pointer, length and capacity |
+| `[]T` listed in `gocc-omit-cap` | Pointer and length |
 
-Building gocc requires Go 1.27 or newer: `golang.org/x/arch` needs 1.26 for its AVX/AVX-512
-decoder, and the set of instructions emitted as Plan 9 text rather than raw bytes was verified
-against the Go 1.27 assembler. Some generated instructions, such as ARM64 VBIC, also require Go 1.27 to assemble.
+List slice names separated by commas, as in `// gocc-omit-cap: a, b`.
+This can make room for more arguments. On amd64, three slices fit in
+the six integer registers if you omit their capacities. Otherwise only
+two fit. The Go signature stays the same.
 
-### Migrating existing projects
+### Accepting both strings and byte slices
 
-Compilation now runs locally by default. To use remote compilation, upgrade both
-the client and server together and set `GOCC_SERVER` to your server address.
-The previous hosted endpoint and WebRequest protocol are no longer used.
+To sum the bytes of a string without converting it to a slice, replace
+the two comments above `sum` with these lines.
 
-For C files without gocc signatures, the generator infers Go declarations for
-non-static void functions. Adding an explicit signature selects annotated functions
-only. Use arm64 for a single portable target, or pair neon (non-Darwin) with
-apple (Darwin) for separate implementations.
-
-Before you use gocc, you need to install the LLVM toolchain. On Ubuntu, you can do it with the following commands (LLVM 15 was used the most during development of gocc):
-
-```bash
-sudo apt install build-essential
-bash -c "$(wget -O - https://apt.llvm.org/llvm.sh)"
+```c
+// gocc: Sum(data []byte) uint64
+// gocc-variant: SumString(data string) uint64
 ```
 
-For cross-compilation you will also need to install the appropriate toolchain. For example, for ARM Linux:
+Run gocc again. Now `SumString("abc")` returns `294`. The string wrapper pads the
+argument to the size of a slice and jumps to the same assembly as `Sum`.
 
-```bash
-sudo apt install -qy binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+You can add several variants. Only the function name and the choice of
+`string` or `[]byte` may change. For a function with multiple such parameters,
+include one signature that uses `[]byte` everywhere the variants allow it.
+With variants, the C function takes a pointer and length for every string
+and slice. Leave out all capacities.
+
+## Target architectures
+
+Use `-a` to choose a target. The default is `amd64`.
+
+| Go architecture | Targets |
+| --- | --- |
+| amd64 | `amd64`, `avx2`, `avx512` |
+| arm64 | `arm64`, `sve`, `sve2`, `neon` (outside Darwin), `apple` (Darwin only) |
+
+To ship the same function on amd64 and arm64, give each pair of files
+a different suffix. Run these two commands in place of the one above.
+
+```sh
+gocc csrc/sum.c -p stats -a amd64 -O3 --suffix _amd64
+gocc csrc/sum.c -p stats -a arm64 -O3 --suffix _arm64
 ```
 
-On macOS, you'll need to install Xcode, which includes clang and other build essentials:
+Cross-compilation may require headers and tools for the target. For
+Linux arm64 on Ubuntu, install `gcc-aarch64-linux-gnu` and
+`binutils-aarch64-linux-gnu`.
 
-```bash
-xcode-select --install
-```
+If you generate several versions for the same architecture, use
+`--function-suffix` to give them distinct Go names. Check CPU support
+before calling a version that requires extra instructions. For example,
+`-a avx2` enables both AVX2 and FMA.
 
-The `example` folder includes matrix multiplication using intrinsics compiled for amd64 and arm64, as well
-as an example that only uses clang's auto-vectorization. See the `example/gen.sh` script to see how gocc
-can be invoked.
+See [example/gen.sh](example/gen.sh) for the commands that build the
+[matrix multiplication and auto-vectorization examples](example/).
 
-## Compiling on another machine
+## Reading the assembly
 
-gocc compiles on the machine it runs on. To have every machine use the compiler of one of them, or
-to generate code on a machine without clang, run the web server on the machine that has the
-toolchain:
-
-```bash
-GOCC_TOKEN=some-secret go run github.com/kelindar/gocc/cmd/webserver@latest --listen :8080
-```
-
-and point gocc at it from the others, with the `--server` flag or the environment:
-
-```bash
-export GOCC_SERVER=http://that-machine:8080 GOCC_TOKEN=some-secret
-gocc csrc/ascii_neon.c -p ascii -o ./ -a arm64 -O3
-```
-
-The client sends the source together with the files it includes with quotes (`#include "x.h"`),
-as far as they exist next to the including file, and writes the generated files as a local run
-would. All options work the same; `--with-os-tag` uses the operating system of the client.
-`-l` compiles locally even when `GOCC_SERVER` is set.
-
-The server is for machines and networks you trust. A client picks the compiler options and the
-source, and with them can make the compiler read and write files as the user running the server.
-The token keeps strangers out, it does not make the server safe to offer to them. Without
-`--listen` it only accepts connections from its own machine, which is enough behind an SSH tunnel
-(`ssh -L 8080:localhost:8080 that-machine`). `GET /health` reports its compiler.
+gocc writes Plan 9 mnemonics when the Go assembler can reproduce Clang's
+machine code. Where it can't, you'll see raw bytes with the decoded
+instruction in a comment. gocc formats the output with `asmfmt`.
 
 ## Limitations
 
-This tool does not support most of the C features, it's not a replacement for C/Go. If you are using this for production code, make sure to test the generated code thoroughly. Also, this is not meant to be general-purpose tool, but rather a tool for solving my own problems of speeding up certain routines.
+Keep functions self-contained and test the generated code on each target.
+gocc supports C only. It can't call external libraries or allocate heap memory.
 
-- Only supports C code that can be compiled by `clang`.
-- Does not support C++ code or templates for now.
-- Calls to external C libraries are not supported. Internal helper calls (including
-  tail calls) require `--with-internal-functions`, which is experimental; recursive
-  helpers and helpers reachable from multiple exported functions are rejected, as
-  are helpers that take arguments on the stack (more than 8 integer arguments on
-  arm64, 6 on amd64).
-- No dynamic stack allocation: VLAs and `alloca` are rejected. Go only keeps the
-  amd64 stack 8-byte aligned; aligned vector moves to and from the stack are
-  rewritten to unaligned ones. A function whose code still depends on the
-  alignment of its frame realigns SP inside it: one with a legacy SSE instruction
-  that takes its operand from the stack, or one that passes the address of a
-  local to code using aligned accesses, such as a helper taking a `__m128i *`.
-  That makes it SPWRITE for the Go toolchain, so tracebacks, CPU profiles
-  included, end at it. Compile with AVX to avoid the first case. Over-aligned
-  locals are only 16-byte aligned on arm64.
-- No dynamic memory allocation.
-- Currently limited to 6 arguments per function.
-- Function-local `static const` tables are supported on arm64; on amd64 clang's
-  Intel-syntax assembler cannot re-assemble the dotted `fn.table` symbol it emits,
-  so use file-scope `static const` tables instead.
+- **Arguments.** Integer and pointer arguments share six registers on amd64
+  and eight on arm64. Both targets have eight separate floating-point
+  argument registers. Count the C parameters after expanding strings and slices.
+- **Helper functions.** If Clang leaves a call or tail call to an internal
+  helper, try `--with-internal-functions` (experimental). Helpers can't
+  recurse, take arguments on the stack or serve multiple exported functions.
+- **Local arrays.** Variable-length arrays and `alloca` aren't supported.
+  On arm64, local variables get at most 16-byte alignment.
+- **Lookup tables.** Put `static const` tables at file scope on amd64.
+  Clang's Intel-syntax assembler can't reassemble the dotted names it
+  generates for function-local tables. On arm64 either scope works.
 
-## Resources
+### Stack alignment on amd64
 
-The ideas of this are built on top of others who have done similar things, such as
+Go guarantees 8-byte stack alignment on amd64. gocc rewrites aligned vector
+moves on the stack to use unaligned moves. Some functions still need to
+realign the stack pointer, for example when a legacy SSE instruction reads
+a stack operand or a helper requires an aligned pointer to a local variable.
+
+Go marks these functions as `SPWRITE`. Stack traces and CPU profiles stop
+at that frame. Compiling with AVX can avoid the legacy SSE case.
+
+## Remote compilation
+
+gocc compiles locally by default. If you keep LLVM on a separate build
+machine, run the server there.
+
+```sh
+go run github.com/kelindar/gocc/cmd/webserver@latest
+```
+
+The server listens on `localhost:8080`. From your development machine,
+open an SSH tunnel and leave it running.
+
+```sh
+ssh -N -L 8080:localhost:8080 build-host
+```
+
+In another terminal, run the same command with `--server`.
+
+```sh
+gocc csrc/sum.c -p stats -a amd64 -O3 --server http://localhost:8080
+```
+
+The client sends the C source and local headers included with quotes,
+such as `#include "sum.h"`, and writes the output locally. The
+`--with-os-tag` flag uses the client's operating system. To use the
+server by default, set `GOCC_SERVER`. Pass `-l` to compile locally again.
+`GET /health` reports the server's compiler.
+
+Only give trusted users access. Compiler options let clients read and
+write files as the server user. If you use `--listen :8080` to accept
+network connections, set the same `GOCC_TOKEN` on the server and client
+and restrict network access. The token controls who can submit code.
+It doesn't limit what the compiler can do.
+
+If you're upgrading from the old hosted service, upgrade the client and
+server together and set `GOCC_SERVER`. The old WebRequest protocol is
+no longer supported.
+
+## Further reading
 
 - [c2goasm](https://github.com/minio/c2goasm) and [asm2plan9s](https://github.com/minio/asm2plan9s) by Minio
 - [gorse/goat by Gorse](https://github.com/gorse-io/gorse/tree/master/cmd/goat)
